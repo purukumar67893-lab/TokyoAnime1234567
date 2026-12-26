@@ -1,6 +1,7 @@
 import { getMedia } from '../core/anilist.js';
 import { extractMegaPlayDetails } from "../extractors/megaplay.js";
 import { buildTitleSearchQueries, buildTitles, decodeEntities, titleIdentityScore } from "../core/new-provider-utils.js";
+import { get as cacheGet, set as cacheSet, isFresh as cacheIsFresh, SHOW_IDENTITY_TTL } from "../core/smartcache.js";
 
 const ANIKOTO = "https://anikototv.bz";
 const MAPPER = "https://mapper.nekostream.site/api/mal";
@@ -19,7 +20,10 @@ function normalize(s) {
 }
 
 async function httpGet(url, headers = {}) {
-  const res = await fetch(url, { headers: { "User-Agent": UA, Accept: "text/html,*/*", ...headers } });
+  const res = await fetch(url, {
+    headers: { "User-Agent": UA, Accept: "text/html,*/*", ...headers },
+    signal: AbortSignal.timeout(5500),
+  });
   if (!res.ok) {
     const _raw = await res.text().catch(() => null);
     const _e = new Error(`HTTP ${res.status} fetching ${url}`);
@@ -30,7 +34,10 @@ async function httpGet(url, headers = {}) {
 }
 
 async function getJSON(url, headers = {}) {
-  const res = await fetch(url, { headers: { "User-Agent": UA, Accept: "application/json,*/*", ...headers } });
+  const res = await fetch(url, {
+    headers: { "User-Agent": UA, Accept: "application/json,*/*", ...headers },
+    signal: AbortSignal.timeout(5500),
+  });
   if (!res.ok) {
     const _raw = await res.text().catch(() => null);
     const _e = new Error(`HTTP ${res.status} fetching ${url}`);
@@ -147,35 +154,12 @@ async function inspectAnikotoCandidate(candidate) {
   return episodes.length ? { ...candidate, showId, episodes } : null;
 }
 
-async function findAnikotoShow(media, anizip) {
-  const mappings = anizip ?? await getJSON(`${ANIZIP}?anilist_id=${media.id}`).catch(() => null);
-  const titles = [...new Set(buildTitles(media, mappings).filter(Boolean))];
-  const keywords = buildTitleSearchQueries(titles, 18);
-  const allCandidatesMap = new Map();
-  for (let index = 0; index < keywords.length; index += 4) {
-    const results = await Promise.all(keywords.slice(index, index + 4).map((keyword) => searchAnikoto(keyword).catch(() => [])));
-    for (const list of results) for (const candidate of list) allCandidatesMap.set(candidate.slug, candidate);
-  }
-
-  const candidates = [...allCandidatesMap.values()].map((candidate) => {
-    const titleScore = titleIdentityScore(titles, [candidate.name, candidate.jp, candidate.slug.replace(/-/g, " ")]);
-    return { ...candidate, titleScore, legacyScore: scoreCandidate(candidate, media.title?.english, media.title?.romaji, media.synonyms || []) };
-  }).filter((candidate) => candidate.titleScore >= 0.28)
-    .sort((left, right) => right.titleScore - left.titleScore || right.legacyScore - left.legacyScore)
-    .slice(0, 12);
-
-  if (!candidates.length) throw new Error(`No confident Anikoto title candidates for AniList ${media.id}`);
-  const inspected = [];
-  for (let index = 0; index < candidates.length; index += 4) {
-    const batch = await Promise.allSettled(candidates.slice(index, index + 4).map(inspectAnikotoCandidate));
-    for (const result of batch) if (result.status === "fulfilled" && result.value) inspected.push(result.value);
-  }
-
+function resolveMatchedShow(inspected, media) {
   const expectedMal = Number(media.idMal) || null;
+  const expectedEpisodes = Number(media.episodes) > 0 ? Number(media.episodes) : null;
   if (expectedMal) {
     const exact = inspected.filter((candidate) => candidate.episodes.some((episode) => episode.malId === expectedMal));
     if (exact.length) {
-      const expectedEpisodes = Number(media.episodes) > 0 ? Number(media.episodes) : null;
       const getMatchMetrics = (candidate) => {
         const rows = candidate.episodes.filter((episode) => episode.malId === expectedMal);
         const numbers = new Set(rows.map((episode) => episode.number));
@@ -231,10 +215,88 @@ async function findAnikotoShow(media, anizip) {
   }).sort((left, right) => right.titleScore - left.titleScore || right.legacyScore - left.legacyScore);
   const chosen = viable[0];
   const runnerUp = viable[1];
-  if (!chosen || runnerUp && chosen.titleScore - runnerUp.titleScore < 0.08) {
-    throw new Error(`No confident Anikoto identity match for AniList ${media.id}`);
+  if (!chosen || (runnerUp && chosen.titleScore - runnerUp.titleScore < 0.08)) {
+    return null;
   }
   return { ...chosen, title: chosen.name, malId: expectedMal };
+}
+
+async function findAnikotoShow(media, anizip) {
+  const cacheKey = `np:match2:anikoto:${media.id}`;
+  const cached = cacheGet(cacheKey);
+  if (cacheIsFresh(cached)) return cached.data;
+
+  const mappings = anizip ?? await getJSON(`${ANIZIP}?anilist_id=${media.id}`).catch(() => null);
+  const titles = [...new Set(buildTitles(media, mappings).filter(Boolean))];
+  const keywords = buildTitleSearchQueries(titles, 10);
+  const allCandidatesMap = new Map();
+  const inspectedMap = new Map();
+  const expectedMal = Number(media.idMal) || null;
+  const expectedEpisodes = Number(media.episodes) > 0 ? Number(media.episodes) : null;
+
+  for (let index = 0; index < keywords.length; index += 3) {
+    const results = await Promise.all(keywords.slice(index, index + 3).map((keyword) => searchAnikoto(keyword).catch(() => [])));
+    for (const list of results) for (const candidate of list) allCandidatesMap.set(candidate.slug, candidate);
+
+    const ranked = [...allCandidatesMap.values()].map((candidate) => {
+      const titleScore = titleIdentityScore(titles, [candidate.name, candidate.jp, candidate.slug.replace(/-/g, " ")]);
+      return { ...candidate, titleScore, legacyScore: scoreCandidate(candidate, media.title?.english, media.title?.romaji, media.synonyms || []) };
+    }).filter((candidate) => candidate.titleScore >= 0.28)
+      .sort((left, right) => right.titleScore - left.titleScore || right.legacyScore - left.legacyScore)
+      .slice(0, 8);
+
+    const toInspect = ranked.filter((c) => !inspectedMap.has(c.slug)).slice(0, 4);
+    if (toInspect.length) {
+      const batch = await Promise.allSettled(toInspect.map(inspectAnikotoCandidate));
+      for (let i = 0; i < toInspect.length; i++) {
+        const res = batch[i];
+        inspectedMap.set(toInspect[i].slug, res.status === "fulfilled" ? res.value : null);
+      }
+    }
+
+    const inspectedList = [...inspectedMap.values()].filter(Boolean);
+    if (expectedMal) {
+      const exactHit = inspectedList.find((candidate) => {
+        const rows = candidate.episodes.filter((episode) => episode.malId === expectedMal);
+        if (!rows.length) return false;
+        return !expectedEpisodes || rows.length >= Math.min(expectedEpisodes, 1);
+      });
+      if (exactHit && (!expectedEpisodes || exactHit.episodes.filter((e) => e.malId === expectedMal).length >= expectedEpisodes)) {
+        const match = resolveMatchedShow(inspectedList, media);
+        if (match) {
+          cacheSet(cacheKey, match, SHOW_IDENTITY_TTL);
+          return match;
+        }
+      }
+    }
+  }
+
+  const candidates = [...allCandidatesMap.values()].map((candidate) => {
+    const titleScore = titleIdentityScore(titles, [candidate.name, candidate.jp, candidate.slug.replace(/-/g, " ")]);
+    return { ...candidate, titleScore, legacyScore: scoreCandidate(candidate, media.title?.english, media.title?.romaji, media.synonyms || []) };
+  }).filter((candidate) => candidate.titleScore >= 0.28)
+    .sort((left, right) => right.titleScore - left.titleScore || right.legacyScore - left.legacyScore)
+    .slice(0, 8);
+
+  if (!candidates.length) throw new Error(`No confident Anikoto title candidates for AniList ${media.id}`);
+
+  const remaining = candidates.filter((c) => !inspectedMap.has(c.slug));
+  for (let index = 0; index < remaining.length; index += 4) {
+    const slice = remaining.slice(index, index + 4);
+    const batch = await Promise.allSettled(slice.map(inspectAnikotoCandidate));
+    for (let i = 0; i < slice.length; i++) {
+      const res = batch[i];
+      inspectedMap.set(slice[i].slug, res.status === "fulfilled" ? res.value : null);
+    }
+  }
+
+  const inspected = [...inspectedMap.values()].filter(Boolean);
+  const resolved = resolveMatchedShow(inspected, media);
+  if (!resolved) {
+    throw new Error(`No confident Anikoto identity match for AniList ${media.id}`);
+  }
+  cacheSet(cacheKey, resolved, SHOW_IDENTITY_TTL);
+  return resolved;
 }
 
 function mapTrack(t, source) {
@@ -408,51 +470,79 @@ async function handleWatch(anilistId, audio, epNum, ctx = {}) {
   const subSeen = new Set();
   const dlSeen = new Set();
 
+  const uniqueServerItems = [];
   for (const item of serverItems) {
     const serverKey = `${item.name}:${item.subtitleType || item.serverType || audio}`;
     if (serverSeen.has(serverKey)) continue;
     serverSeen.add(serverKey);
+    uniqueServerItems.push(item);
+  }
 
-    const resolved = item.linkId.startsWith("http")
-      ? { result: { url: item.linkId } }
-      : await getJSON(`${ANIKOTO}/ajax/server?get=${encodeURIComponent(item.linkId)}`, {
-          "X-Requested-With": "XMLHttpRequest",
-          Referer: `${ANIKOTO}/`
-        }).catch(() => null);
+  const [serverResults, dlResults] = await Promise.all([
+    Promise.allSettled(
+      uniqueServerItems.map(async (item) => {
+        const resolved = item.linkId.startsWith("http")
+          ? { result: { url: item.linkId } }
+          : await getJSON(`${ANIKOTO}/ajax/server?get=${encodeURIComponent(item.linkId)}`, {
+              "X-Requested-With": "XMLHttpRequest",
+              Referer: `${ANIKOTO}/`
+            }).catch(() => null);
 
-    const embedUrl = resolved?.result?.url;
-    if (!embedUrl) continue;
+        const embedUrl = resolved?.result?.url;
+        if (!embedUrl) return null;
 
-    let serverIntro = { start: 0, end: 0 };
-    let serverOutro = { start: 0, end: 0 };
+        let serverIntro = { start: 0, end: 0 };
+        let serverOutro = { start: 0, end: 0 };
 
-    if (resolved?.result?.skip_data?.intro?.length === 2) {
-      const [s, e] = resolved.result.skip_data.intro;
-      if (s || e) serverIntro = { start: Number(s) || 0, end: Number(e) || 0 };
-    }
-    if (resolved?.result?.skip_data?.outro?.length === 2) {
-      const [s, e] = resolved.result.skip_data.outro;
-      if (s || e) serverOutro = { start: Number(s) || 0, end: Number(e) || 0 };
-    }
-
-    const hlsSources = [];
-
-    if (embedUrl.includes("#aHR0c")) {
-      const b64 = embedUrl.split("#")[1];
-      try {
-        const decodedUrl = atob(b64);
-        if (decodedUrl.includes(".m3u8")) {
-          hlsSources.push({ url: decodedUrl, variant: null });
+        if (resolved?.result?.skip_data?.intro?.length === 2) {
+          const [s, e] = resolved.result.skip_data.intro;
+          if (s || e) serverIntro = { start: Number(s) || 0, end: Number(e) || 0 };
         }
-      } catch (e) {}
-    }
+        if (resolved?.result?.skip_data?.outro?.length === 2) {
+          const [s, e] = resolved.result.skip_data.outro;
+          if (s || e) serverOutro = { start: Number(s) || 0, end: Number(e) || 0 };
+        }
 
-    const extracted = await extractEmbedSource(embedUrl);
+        const hlsSources = [];
+
+        if (embedUrl.includes("#aHR0c")) {
+          const b64 = embedUrl.split("#")[1];
+          try {
+            const decodedUrl = atob(b64);
+            if (decodedUrl.includes(".m3u8")) {
+              hlsSources.push({ url: decodedUrl, variant: null });
+            }
+          } catch (e) {}
+        }
+
+        const extracted = await extractEmbedSource(embedUrl).catch(() => null);
+        return { item, embedUrl, serverIntro, serverOutro, hlsSources, extracted };
+      })
+    ),
+    Promise.allSettled(
+      downloadItems.map(async (dl) => {
+        let dlUrl = dl.url;
+        if (!dlUrl && dl.linkId) {
+          const resolved = await getJSON(`${ANIKOTO}/ajax/server?get=${encodeURIComponent(dl.linkId)}`, {
+            "X-Requested-With": "XMLHttpRequest",
+            Referer: `${ANIKOTO}/`
+          }).catch(() => null);
+          dlUrl = resolved?.result?.url;
+        }
+        return dlUrl ? { url: dlUrl, label: dl.name } : null;
+      })
+    )
+  ]);
+
+  for (const res of serverResults) {
+    if (res.status !== "fulfilled" || !res.value) continue;
+    const { item, embedUrl, hlsSources, extracted } = res.value;
+    let { serverIntro, serverOutro } = res.value;
     const itemSubs = [];
 
     if (extracted?.sources?.length) {
       for (const source of extracted.sources) {
-        if (!hlsSources.some((item) => item.url === source.url)) hlsSources.push(source);
+        if (!hlsSources.some((existing) => existing.url === source.url)) hlsSources.push(source);
       }
 
       for (const t of extracted.tracks ?? []) {
@@ -515,22 +605,12 @@ async function handleWatch(anilistId, audio, epNum, ctx = {}) {
     }
   }
 
-  for (const dl of downloadItems) {
-    let dlUrl = dl.url;
-    if (!dlUrl && dl.linkId) {
-      const resolved = await getJSON(`${ANIKOTO}/ajax/server?get=${encodeURIComponent(dl.linkId)}`, {
-        "X-Requested-With": "XMLHttpRequest",
-        Referer: `${ANIKOTO}/`
-      }).catch(() => null);
-      dlUrl = resolved?.result?.url;
-    }
-
+  for (const res of dlResults) {
+    if (res.status !== "fulfilled" || !res.value) continue;
+    const { url: dlUrl, label } = res.value;
     if (dlUrl && !dlSeen.has(dlUrl)) {
       dlSeen.add(dlUrl);
-      downloads.push({
-        url: dlUrl,
-        label: dl.name
-      });
+      downloads.push({ url: dlUrl, label });
     }
   }
 

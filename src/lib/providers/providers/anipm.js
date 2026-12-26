@@ -1,7 +1,7 @@
 import { getMedia } from "../core/anilist.js";
 import { buildTitleSearchQueries, buildTitles, episodeMeta, json } from "../core/new-provider-utils.js";
 import { get, set, isFresh, SHOW_IDENTITY_TTL } from "../core/smartcache.js";
-import { wreqFetch } from "../core/wreq.js";
+import { resetWreqSession, wreqFetch } from "../core/wreq.js";
 
 const SITE = "https://ani.pm";
 const EMBED = "https://embed.settlar.io";
@@ -20,18 +20,29 @@ function requestHeaders(referer = `${SITE}/`) {
 
 async function wreq(url, options = {}) {
   try {
-    const res = await wreqFetch(url, {
+    let res = await wreqFetch(url, {
       session: "anipm",
       browser: BROWSER,
       os: OS,
+      timeoutMs: 6500,
       ...options,
     });
+    if (res.status === 403) {
+      await resetWreqSession("anipm", BROWSER, OS);
+      res = await wreqFetch(url, {
+        session: "anipm",
+        browser: BROWSER,
+        os: OS,
+        timeoutMs: 6500,
+        ...options,
+      });
+    }
     if (res.ok || res.status < 400) return res;
   } catch {
     // Fall back to standard fetch if wreq-js is unavailable or fails
   }
-  const { session: _s, browser: _b, os: _o, warm: _w, ...fetchOpts } = options;
-  return fetch(url, fetchOpts);
+  const { session: _s, browser: _b, os: _o, warm: _w, timeoutMs: _t, ...fetchOpts } = options;
+  return fetch(url, { ...fetchOpts, signal: AbortSignal.timeout(5500) });
 }
 
 async function requestJson(url, referer = `${SITE}/`) {
@@ -90,6 +101,23 @@ async function bootstrap(series, episode, audio) {
   return requestJson(url.href);
 }
 
+async function resolveCandidateSeries(candidate, media) {
+  try {
+    const data = await bootstrap(candidate, 1, "sub");
+    const core = verifyBootstrap(data, media);
+    const episodes = Array.isArray(core.episodes) ? core.episodes : [];
+    if (!episodes.length) return null;
+    return {
+      ...candidate,
+      title: core.title || candidate.title,
+      episodes,
+      packages: data.anipmPackages?.episodes ?? data.packages?.episodes ?? {},
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function resolveSeries(anilistId, ctx = {}) {
   const key = `np:match2:anipm:${anilistId}`;
   const cached = get(key);
@@ -98,9 +126,10 @@ async function resolveSeries(anilistId, ctx = {}) {
   const titles = titleVariants(media, ctx.anizip);
   if (!titles.length) throw new Error(`Ani.pm has no AniList titles for ${anilistId}`);
   const candidates = new Map();
-  const queries = buildTitleSearchQueries(titles, 16);
-  for (let index = 0; index < queries.length; index += 4) {
-    const batches = await Promise.all(queries.slice(index, index + 4).map(async (title) => {
+  const checkedKeys = new Set();
+  const queries = buildTitleSearchQueries(titles, 10);
+  for (let index = 0; index < queries.length; index += 3) {
+    const batches = await Promise.all(queries.slice(index, index + 3).map(async (title) => {
       try {
         const url = new URL("/api/anime/search", SITE);
         url.searchParams.set("q", title);
@@ -118,23 +147,14 @@ async function resolveSeries(anilistId, ctx = {}) {
         }
       }
     }
-  }
-  for (const candidate of candidates.values()) {
-    for (const episode of [1]) {
-      try {
-        const data = await bootstrap(candidate, episode, "sub");
-        const core = verifyBootstrap(data, media);
-        const episodes = Array.isArray(core.episodes) ? core.episodes : [];
-        const series = {
-          ...candidate,
-          title: core.title || candidate.title,
-          episodes,
-          packages: data.anipmPackages?.episodes ?? data.packages?.episodes ?? {},
-        };
-        if (!episodes.length) continue;
+    for (const [candKey, candidate] of candidates) {
+      if (checkedKeys.has(candKey)) continue;
+      checkedKeys.add(candKey);
+      const series = await resolveCandidateSeries(candidate, media);
+      if (series) {
         set(key, series, SHOW_IDENTITY_TTL);
         return series;
-      } catch {}
+      }
     }
   }
   throw new Error(`Ani.pm could not confidently map AniList ${anilistId}`);
@@ -247,25 +267,29 @@ async function handleWatch(anilistId, audio, epNum, ctx = {}) {
   if (!selection) throw new Error("Ani.pm bootstrap is missing Settlar selection data");
   const currentSeries = { ...series, selection };
   const channels = [audio, ...(packageInfo?.[`${audio}hard`] === true ? [`${audio}hard`] : [])];
+  const channelResults = await Promise.allSettled(
+    channels.map((channel) => getChannelUrl(currentSeries, epNum, audio, channel).then((resolved) => ({ channel, resolved }))),
+  );
+  const primaryResult = channelResults[0];
+  if (primaryResult?.status === "rejected" && channelResults.every((r) => r.status === "rejected")) {
+    throw primaryResult.reason;
+  }
   const streams = [];
-  for (const channel of channels) {
-    try {
-      const resolved = await getChannelUrl(currentSeries, epNum, audio, channel);
-      streams.push({
-        url: resolved.url,
-        type: "hls",
-        server: "Ani.pm",
-        referer: resolved.referer,
-        embed: resolved.embedUrl,
-        subtitleType: channel.endsWith("hard") ? "hardsub" : "softsub",
-        audioLang: resolved.audioLang,
-        subtitles: resolved.subtitles,
-        priority: channel.endsWith("hard") ? 4 : 5,
-        isActive: streams.length === 0,
-      });
-    } catch (error) {
-      if (channel === audio) throw error;
-    }
+  for (const res of channelResults) {
+    if (res.status !== "fulfilled") continue;
+    const { channel, resolved } = res.value;
+    streams.push({
+      url: resolved.url,
+      type: "hls",
+      server: "Ani.pm",
+      referer: resolved.referer,
+      embed: resolved.embedUrl,
+      subtitleType: channel.endsWith("hard") ? "hardsub" : "softsub",
+      audioLang: resolved.audioLang,
+      subtitles: resolved.subtitles,
+      priority: channel.endsWith("hard") ? 4 : 5,
+      isActive: streams.length === 0,
+    });
   }
   return json({
     anilistId: Number(anilistId),

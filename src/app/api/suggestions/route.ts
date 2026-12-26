@@ -1,6 +1,9 @@
 import { CACHE_HEADERS, fetchSuggestions } from "@/lib/anilist";
 import { NextRequest, NextResponse } from "next/server";
 
+export const runtime = "nodejs";
+export const maxDuration = 30;
+
 export async function GET(req: NextRequest) {
   try {
     const q = req.nextUrl.searchParams.get("query") || req.nextUrl.searchParams.get("q") || "";

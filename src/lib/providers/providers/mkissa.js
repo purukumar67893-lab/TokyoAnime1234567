@@ -13,7 +13,7 @@ const ANIZIP = "https://api.ani.zip/mappings";
 const CONTENT_LANE = "k7";
 const REFERER_HOST = "mkissa.to";
 const KEY_GROUP = "mkissa";
-const BOOT_EPOCH_MS = 604800000;
+const BOOT_EPOCHS_MS = [315360000000, 604800000];
 const BOOT_GRACE_MS = 86400000;
 const AA_REQ_MS = 300000;
 const WATCH_MEMORY_TTL = 3 * 60 * 60 * 1000;
@@ -119,8 +119,10 @@ function apiHeaders(buildId, headers = {}) {
 __name(apiHeaders, "apiHeaders");
 
 async function sessionFetch(url, options = {}) {
+  const signal = options.signal || AbortSignal.timeout(FETCH_TIMEOUT_MS);
   const res = await fetch(url, {
     ...options,
+    signal,
     headers: browserHeaders(options.headers || {}),
   });
   storeCookies(res.headers);
@@ -132,6 +134,7 @@ async function apiSessionFetch(url, options = {}) {
   try {
     const res = await wreqFetch(url, {
       ...options,
+      timeoutMs: FETCH_TIMEOUT_MS,
       warm: [{
         url: `${REFERER}/`,
         headers: { Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" },
@@ -688,10 +691,15 @@ function buildMask(config) {
 }
 __name(buildMask, "buildMask");
 
-function currentEpochs(now = Date.now()) {
-  const epoch = Math.floor(now / BOOT_EPOCH_MS);
-  const previousGrace = now - epoch * BOOT_EPOCH_MS < BOOT_GRACE_MS && epoch > 0 ? epoch - 1 : epoch;
-  return [...new Set([previousGrace, epoch])];
+function currentEpochs(now = Date.now(), epochMsList = BOOT_EPOCHS_MS) {
+  const out = [];
+  for (const ms of epochMsList) {
+    if (!Number.isFinite(ms) || ms <= 0) continue;
+    const epoch = Math.floor(now / ms);
+    if (now - epoch * ms < BOOT_GRACE_MS && epoch > 0) out.push(epoch - 1);
+    out.push(epoch);
+  }
+  return [...new Set(out)];
 }
 __name(currentEpochs, "currentEpochs");
 
@@ -1016,8 +1024,8 @@ async function apiEpisode(query, variables, options = {}) {
         if (err.code !== "NEED_CAPTCHA") throw err;
       }
     }
-    if (captchaRetry < 5) {
-      await sleep(1500 + captchaRetry * 1200);
+    if (captchaRetry < 1) {
+      await sleep(800);
       return apiEpisode(query, variables, { force: true, captchaRetry: captchaRetry + 1, postFallback: true });
     }
     const err = new Error("MKissa requested captcha");
@@ -1304,10 +1312,16 @@ async function extractClock(url) {
 }
 __name(extractClock, "extractClock");
 
-function embedMediaType(url) {
+function embedMediaType(url, sourceName = "") {
   if (!url) return null;
   if (url.includes(".m3u8")) return "hls";
   if (url.includes(".mp4")) return "mp4";
+  if (
+    /mp4/i.test(sourceName) ||
+    /fast4speed\.rsvp\/media/i.test(url)
+  ) {
+    return "mp4";
+  }
   return "direct";
 }
 __name(embedMediaType, "embedMediaType");
@@ -1343,7 +1357,7 @@ async function extractSource(src) {
     name: src.sourceName || "",
     url,
     extractedUrl,
-    extractedType: embedMediaType(extractedUrl),
+    extractedType: embedMediaType(extractedUrl, src.sourceName || ""),
     type: src.type,
     priority: src.priority,
     headers: {
@@ -1630,6 +1644,17 @@ async function handleWatch(anilistId, audio, epNum, captcha = null) {
   if (!episode) throw new Error("Episode not found");
   const sources = await Promise.all((episode.sourceUrls || []).map(extractSource));
   sources.sort((a, b) => b.priority - a.priority);
+  const streams = sources
+    .filter((s) => s.extractedUrl && (s.extractedType === "hls" || s.extractedType === "mp4"))
+    .map((s, idx) => ({
+      url: s.extractedUrl,
+      type: s.extractedType === "mp4" ? "mp4" : "hls",
+      server: s.name || "MKissa",
+      referer: s.headers?.Referer || REFERER,
+      headers: s.headers,
+      priority: idx === 0 ? 5 : 4,
+      isActive: idx === 0,
+    }));
   const epMeta = anizip?.episodes?.[String(epNum)] ?? {};
   const data = {
     anilistId: Number(anilistId),
@@ -1638,6 +1663,7 @@ async function handleWatch(anilistId, audio, epNum, captcha = null) {
     audio,
     intro: epMeta.intro ?? null,
     outro: epMeta.outro ?? null,
+    streams,
     sources
   };
   watchMemoryCache.set(cacheKey, { data, expiresAt: Date.now() + WATCH_MEMORY_TTL });

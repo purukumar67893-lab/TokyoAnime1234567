@@ -1,6 +1,5 @@
 import { GET_EPISODE_DATA } from "@/constants/query-keys";
 import { api } from "@/lib/api";
-import { isLocalProxyActive, resolveApiEndpoint } from "@/lib/local-proxy";
 import { IEpisodeSource, Source, Track } from "@/types/episodes";
 import { StreamSourceItem, WatchSourcesResponse } from "@/types/miruro-api";
 import { useQuery } from "@tanstack/react-query";
@@ -22,31 +21,32 @@ const getEpisodeData = async (
     };
   }
 
-  const endpointUrl = await resolveApiEndpoint(cleanId);
-  const queryPath = isLocalProxyActive()
-    ? `${cleanId}${cleanId.includes("?") ? "&" : "?"}raw=1`
-    : cleanId;
-  const res = endpointUrl.startsWith("http")
-    ? await fetch(endpointUrl).then(async (r) => ({ data: (await r.json()) as WatchSourcesResponse }))
-    : await api.get<WatchSourcesResponse>(queryPath);
+  const res = await api.get<WatchSourcesResponse>(cleanId);
   const data = res.data;
 
   const parts = cleanId.split("/");
   const anilistId = Number(parts[2] || parts[3] || data?.anilistId) || 0;
 
-  const rawStreams: StreamSourceItem[] = Array.isArray(data?.streams) ? data.streams : [];
-  // Filter to playable HLS/MP4 streams (exclude embed-only or DASH-only unless HLS present)
+  const rawStreams: StreamSourceItem[] = Array.isArray(data?.streams)
+    ? data.streams
+    : Array.isArray((data as any)?.sources)
+      ? (data as any).sources
+      : [];
+  // Filter to playable HLS/MP4 streams (exclude embed-only or iframe links)
   const playableStreams = rawStreams
     .filter(
       (s) =>
         s?.url &&
-        s.isActive !== false &&
         (s.type === "hls" ||
           s.type === "m3u8" ||
           s.type === "mp4" ||
           s.url.includes(".m3u8")),
     )
-    .sort((a, b) => (a.priority ?? 99) - (b.priority ?? 99));
+    .sort(
+      (a, b) =>
+        (a.isActive === false ? 1 : 0) - (b.isActive === false ? 1 : 0) ||
+        (a.priority ?? 99) - (b.priority ?? 99),
+    );
 
   const sources: Source[] = playableStreams.map((s) => ({
     url: s.url,
@@ -56,13 +56,6 @@ const getEpisodeData = async (
     headers: s.headers,
     playlist_key: s.playlist_key || s.key,
   }));
-
-  const embedStream = rawStreams.find(
-    (s) =>
-      s?.url &&
-      (s.type === "embed" || s.type === "iframe") &&
-      /^https?:\/\//i.test(s.url),
-  );
 
 const SUB_LANG_MAP: Record<string, string> = {
   en: "English", eng: "English", enm: "English",
@@ -154,7 +147,7 @@ function resolveSubLabel(sub: any, fileUrl: string): string {
     intro: data?.intro || { start: 0, end: 0 },
     outro: data?.outro || { start: 0, end: 0 },
     sources,
-    embedUrl: embedStream?.url,
+    resolvedProvider: data?.resolvedProvider,
     anilistID: anilistId,
     malID: 0,
   };

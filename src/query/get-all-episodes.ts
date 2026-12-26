@@ -7,17 +7,17 @@ import { useQuery } from "@tanstack/react-query";
 
 const KNOWN_PROVIDERS = [
   "anipm",
-  "anizone",
   "reanime",
   "anikoto",
-  "aniwaves",
-  "animegg",
-  "animenosub",
-  "kaa",
-  "animedunya",
-  "animeonsen",
-  "senshi",
   "mkissa",
+  "animenosub",
+  "animegg",
+  "anizone",
+  "animeonsen",
+  "animedunya",
+  "kaa",
+  "aniwaves",
+  "senshi",
 ];
 
 export interface IEpisodesData extends IEpisodes {

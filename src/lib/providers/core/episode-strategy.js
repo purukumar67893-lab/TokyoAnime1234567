@@ -68,7 +68,7 @@ function orderEpisodeFields(data) {
   return { ...data, episodes };
 }
 
-const PROVIDER_TIMEOUT_MS = 8_000;
+const PROVIDER_TIMEOUT_MS = 7_500;
 
 async function safe(label, fn) {
   let timer;

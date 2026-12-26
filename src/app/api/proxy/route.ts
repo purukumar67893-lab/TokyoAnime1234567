@@ -1,10 +1,12 @@
 import { CORS_PNA_HEADERS, handleHlsProxyRequest } from "@/lib/hls-proxy";
 import { NextRequest } from "next/server";
 
+export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
 export async function GET(request: NextRequest) {
-  return handleHlsProxyRequest(request.url, "/api/proxy");
+  return handleHlsProxyRequest(request.url, "/api/proxy", request.headers);
 }
 
 export async function OPTIONS() {

@@ -12,7 +12,10 @@ var H = { "User-Agent": UA5, Accept: "application/json, */*" };
 async function searchReanime(query, genre = null) {
   const params = new URLSearchParams({ q: query, limit: 10 });
   if (genre) params.set("genre", genre);
-  const data = await fetch(`${BASE}/api/v1/search?${params}`, { headers: H }).then(async (r) => {
+  const data = await fetch(`${BASE}/api/v1/search?${params}`, {
+    headers: H,
+    signal: AbortSignal.timeout(5500),
+  }).then(async (r) => {
     const _raw = await r.text();
     if (!r.ok) { const _e = new Error(`reanime search ${r.status}`); _e.rawBody = _raw; throw _e; }
     try { return JSON.parse(_raw); } catch (_pe) { _pe.rawBody = _raw; throw _pe; }
@@ -21,7 +24,10 @@ async function searchReanime(query, genre = null) {
 }
 __name(searchReanime, "searchReanime");
 async function fetchAnimeDetail(animeId) {
-  const res = await fetch(`${BASE}/api/v1/anime/${animeId}`, { headers: H });
+  const res = await fetch(`${BASE}/api/v1/anime/${animeId}`, {
+    headers: H,
+    signal: AbortSignal.timeout(5000),
+  });
   if (!res.ok) return null;
   return res.json().catch(() => null);
 }
@@ -42,69 +48,84 @@ async function resolveSeries(anilistId, ctx = {}) {
   const cached = cacheGet(cacheKey);
   if (cacheIsFresh(cached)) return cached.data;
 
+  const targetId = Number(anilistId);
   const media = ctx.media ?? await getMedia(anilistId);
   const malId = media?.idMal ?? null;
-  const queries = buildTitleSearchQueries(buildTitles(media, ctx.anizip), 16);
-  const searchRequests = queries.map((query) => searchReanime(query));
-  if (media?.genres?.includes("Hentai")) {
-    searchRequests.push(...queries.map((query) => searchReanime(query, "Hentai")));
-  }
+  const queries = buildTitleSearchQueries(buildTitles(media, ctx.anizip), 10);
+  const isHentai = Boolean(media?.genres?.includes("Hentai"));
 
-  const candidates = new Map();
-  await Promise.all(searchRequests.map(async (request) => {
-    for (const r of await request.catch(() => [])) {
-      if (r?.anime_id && !candidates.has(r.anime_id)) candidates.set(r.anime_id, r);
-    }
-  }));
-
-  // Fast pass: AniList CDN cover URLs embed the AniList ID as bx{id}-*.
-  // Prefer candidates that actually have episodes, and only skip detail fetches
-  // if a cover-image match has playable episodes.
-  const coverMatches = [];
-  for (const [id, r] of candidates) {
-    const coverId = extractAnilistIdFromCover(r.cover_image);
-    if (coverId && coverId === Number(anilistId)) {
-      coverMatches.push({
-        animeId: id,
-        title: r.title?.english || r.title?.romaji || id,
-        anilistId: Number(anilistId),
-        malId: null,
-        subbed: Number.isFinite(r.subbed) ? r.subbed : null,
-        dubbed: Number.isFinite(r.dubbed) ? r.dubbed : null,
-        episodesCount: Number.isFinite(r.episodes) ? r.episodes : null,
-        matchType: "cover_image",
-        matchScore: 1,
-      });
-    }
-  }
   const hasPlayable = (item) => (item.subbed ?? 0) + (item.dubbed ?? 0) > 0 || (item.episodesCount ?? 0) > 0;
   const playableRank = (a, b) =>
     ((b.subbed ?? 0) + (b.dubbed ?? 0)) - ((a.subbed ?? 0) + (a.dubbed ?? 0)) ||
     (b.episodesCount ?? 0) - (a.episodesCount ?? 0) ||
     b.matchScore - a.matchScore;
 
-  coverMatches.sort(playableRank);
-  if (coverMatches[0] && hasPlayable(coverMatches[0])) {
-    cacheSet(cacheKey, coverMatches[0], SHOW_IDENTITY_TTL);
-    return coverMatches[0];
+  const candidates = new Map();
+  const findDirectMatches = () => {
+    const matches = [];
+    for (const [id, r] of candidates) {
+      const directAid = Number(r.anilist_id) || null;
+      const coverId = extractAnilistIdFromCover(r.cover_image);
+      const matchedAid = directAid === targetId || coverId === targetId;
+      const matchedMal = Boolean(malId && r.mal_id && Number(r.mal_id) === Number(malId));
+      if (matchedAid || matchedMal) {
+        matches.push({
+          animeId: id,
+          title: r.title?.english || r.title?.romaji || id,
+          anilistId: targetId,
+          malId: r.mal_id ? Number(r.mal_id) : null,
+          subbed: Number.isFinite(r.subbed) ? r.subbed : null,
+          dubbed: Number.isFinite(r.dubbed) ? r.dubbed : null,
+          episodesCount: Number.isFinite(r.episodes) ? r.episodes : null,
+          matchType: directAid === targetId ? "anilist" : matchedAid ? "cover_image" : "mal",
+          matchScore: matchedAid ? 1 : 0.9,
+        });
+      }
+    }
+    matches.sort(playableRank);
+    return matches;
+  };
+
+  for (let i = 0; i < queries.length; i += 3) {
+    const slice = queries.slice(i, i + 3);
+    const reqs = slice.map((q) => searchReanime(q));
+    if (isHentai) reqs.push(...slice.map((q) => searchReanime(q, "Hentai")));
+    await Promise.all(reqs.map(async (request) => {
+      for (const r of await request.catch(() => [])) {
+        if (r?.anime_id && !candidates.has(r.anime_id)) candidates.set(r.anime_id, r);
+      }
+    }));
+    const directMatches = findDirectMatches();
+    if (directMatches[0] && hasPlayable(directMatches[0])) {
+      cacheSet(cacheKey, directMatches[0], SHOW_IDENTITY_TTL);
+      return directMatches[0];
+    }
   }
 
-  // Fallback: fetch detail pages for candidates that had no AniList CDN cover
-  // (TMDB / MAL covers don't embed an ID we can read directly).
-  const needsDetail = [...candidates.keys()].filter(
-    (id) => extractAnilistIdFromCover(candidates.get(id)?.cover_image) === null
-  );
+  const directMatches = findDirectMatches();
+  if (directMatches[0] && hasPlayable(directMatches[0])) {
+    cacheSet(cacheKey, directMatches[0], SHOW_IDENTITY_TTL);
+    return directMatches[0];
+  }
+
+  // Fallback: fetch detail pages for top few candidates missing direct/cover AniList ID
+  const needsDetail = [...candidates.keys()]
+    .filter((id) => {
+      const r = candidates.get(id);
+      return !r?.anilist_id && extractAnilistIdFromCover(r?.cover_image) === null;
+    })
+    .slice(0, 4);
   const details = await Promise.all(
     needsDetail.map(async (id) => ({ id, detail: await fetchAnimeDetail(id).catch(() => null) }))
   );
 
   const detailMatches = [];
   for (const { id, detail } of details) {
-    if (detail?.anilist_id && Number(detail.anilist_id) === Number(anilistId)) {
+    if (detail?.anilist_id && Number(detail.anilist_id) === targetId) {
       detailMatches.push({
         animeId: id,
         title: detail.title?.english || detail.title?.romaji || candidates.get(id)?.title?.english || id,
-        anilistId: Number(anilistId),
+        anilistId: targetId,
         malId: detail.mal_id || null,
         subbed: Number.isFinite(detail.subbed) ? detail.subbed : null,
         dubbed: Number.isFinite(detail.dubbed) ? detail.dubbed : null,
@@ -116,7 +137,7 @@ async function resolveSeries(anilistId, ctx = {}) {
       detailMatches.push({
         animeId: id,
         title: detail.title?.english || detail.title?.romaji || id,
-        anilistId: Number(anilistId),
+        anilistId: targetId,
         malId: Number(detail.mal_id),
         subbed: Number.isFinite(detail.subbed) ? detail.subbed : null,
         dubbed: Number.isFinite(detail.dubbed) ? detail.dubbed : null,
@@ -127,7 +148,7 @@ async function resolveSeries(anilistId, ctx = {}) {
     }
   }
 
-  const allConfirmed = [...coverMatches, ...detailMatches].sort(playableRank);
+  const allConfirmed = [...directMatches, ...detailMatches].sort(playableRank);
   if (allConfirmed[0]) {
     cacheSet(cacheKey, allConfirmed[0], SHOW_IDENTITY_TTL);
     return allConfirmed[0];
@@ -137,7 +158,10 @@ async function resolveSeries(anilistId, ctx = {}) {
 }
 __name(resolveSeries, "resolveSeries");
 async function fetchEpisodesList(animeId, limit = 2000) {
-  const data = await fetch(`${BASE}/api/v1/anime/${animeId}/episodes?${new URLSearchParams({ limit })}`, { headers: H }).then(async (r) => {
+  const data = await fetch(`${BASE}/api/v1/anime/${animeId}/episodes?${new URLSearchParams({ limit })}`, {
+    headers: H,
+    signal: AbortSignal.timeout(6000),
+  }).then(async (r) => {
     const _raw = await r.text();
     if (!r.ok) { const _e = new Error(`reanime episodes ${r.status}`); _e.rawBody = _raw; throw _e; }
     try { return JSON.parse(_raw); } catch (_pe) { _pe.rawBody = _raw; throw _pe; }
@@ -146,7 +170,7 @@ async function fetchEpisodesList(animeId, limit = 2000) {
 }
 __name(fetchEpisodesList, "fetchEpisodesList");
 async function fetchAnizip(anilistId) {
-  return fetch(`${ANIZIP2}?anilist_id=${anilistId}`).then((r) => r.json()).catch(() => null);
+  return fetch(`${ANIZIP2}?anilist_id=${anilistId}`, { signal: AbortSignal.timeout(5000) }).then((r) => r.json()).catch(() => null);
 }
 __name(fetchAnizip, "fetchAnizip");
 function mergeEpisode(anilistId, ep, meta, audio) {
@@ -199,15 +223,15 @@ async function resolveStream3(anilistId, audio, ep) {
   const slug = series.animeId;
   const order = { "HD-2": 0, "HD-1": 1 };
   const byPrio = (arr) => arr.slice().sort((a, b) => (order[a.serverName] ?? 9) - (order[b.serverName] ?? 9));
-  const [watchRes, flixRes] = await Promise.allSettled([
-    fetch(`${BASE}/api/watch/${slug}/${ep}`, { headers: H }).then(async (r) => {
-      const _raw = await r.text();
-      if (!r.ok) { const _e = new Error(`watch ${r.status}`); _e.rawBody = _raw; throw _e; }
-      try { return JSON.parse(_raw); } catch (_pe) { _pe.rawBody = _raw; throw _pe; }
-    }),
-    fetch(`${BASE}/api/flix/${anilistId}/${ep}`, { headers: H }).then(async (r) => {
+  const [flixRes, watchRes] = await Promise.allSettled([
+    fetch(`${BASE}/api/flix/${anilistId}/${ep}`, { headers: H, signal: AbortSignal.timeout(5500) }).then(async (r) => {
       const _raw = await r.text();
       if (!r.ok) { const _e = new Error(`flix ${r.status}`); _e.rawBody = _raw; throw _e; }
+      try { return JSON.parse(_raw); } catch (_pe) { _pe.rawBody = _raw; throw _pe; }
+    }),
+    fetch(`${BASE}/api/watch/${slug}/${ep}`, { headers: H, signal: AbortSignal.timeout(4500) }).then(async (r) => {
+      const _raw = await r.text();
+      if (!r.ok) { const _e = new Error(`watch ${r.status}`); _e.rawBody = _raw; throw _e; }
       try { return JSON.parse(_raw); } catch (_pe) { _pe.rawBody = _raw; throw _pe; }
     })
   ]);
@@ -232,7 +256,7 @@ async function resolveStream3(anilistId, audio, ep) {
   });
   const decrypted = await Promise.all(uniqueServers.map(async (server, index) => {
     try {
-      const embedRes = await fetch(server.dataLink, { headers: { ...H, Referer: `${BASE}/` } });
+      const embedRes = await fetch(server.dataLink, { headers: { ...H, Referer: `${BASE}/` }, signal: AbortSignal.timeout(5500) });
       if (!embedRes.ok) throw new Error(`Embed fetch failed: ${embedRes.status}`);
       const stream = await extractFlixcloud(await embedRes.text(), { apiBase: FLIX, headers: H, referer: `${BASE}/` });
       return { server, stream, index };
@@ -266,6 +290,8 @@ async function handleWatch3(anilistId, audio, epNum, origin) {
     index,
     url: item.url,
     type: "hls",
+    referer: `${FLIX}/`,
+    headers: { Referer: `${FLIX}/` },
     embed: source.dataLink,
     key: item.key ?? null,
     playlist_key: item.playlist_key ?? item.key ?? null,
@@ -273,7 +299,9 @@ async function handleWatch3(anilistId, audio, epNum, origin) {
     thumbnails_vtt: item.thumbnails_vtt ?? null,
     video_title: item.video_title ?? null,
     intro: item.intro_chapter ?? null,
-    outro: item.outro_chapter ?? null
+    outro: item.outro_chapter ?? null,
+    priority: index === 0 ? 5 : 4,
+    isActive: index === 0,
   })).filter((item) => {
     if (seenStreamUrls.has(item.url)) return false;
     seenStreamUrls.add(item.url);
@@ -281,12 +309,15 @@ async function handleWatch3(anilistId, audio, epNum, origin) {
   });
   const embeds = servers.map((s) => ({ name: s.serverName, type: s.dataType, url: s.dataLink }));
   return json3({
+    anilistId: Number(anilistId),
+    episode: ep,
     anime: title2,
     slug,
     ep,
     audio,
     server,
     stream_url: stream.url,
+    headers: { Referer: `${FLIX}/` },
     streams: cleanStreams,
     subtitles: stream.subtitles,
     thumbnails_vtt: stream.thumbnails_vtt,

@@ -2,7 +2,9 @@ import providerWorker from "@/lib/providers/index.js";
 import { CORS_PNA_HEADERS, decryptFlixManifest } from "@/lib/hls-proxy";
 import { NextRequest, NextResponse } from "next/server";
 
+export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
 const DEAD_STATUSES = new Set([401, 403, 404, 410, 451, 502, 503]);
 
@@ -81,7 +83,7 @@ async function isStreamReachable(
 ): Promise<boolean> {
   if (!stream?.url || typeof stream.url !== "string") return false;
   const type = String(stream.type || "").toLowerCase();
-  if (type === "embed" || type === "iframe") return true;
+  if (type === "embed" || type === "iframe") return false;
 
   const customHeaders: Record<string, string> = {
     ...(defaultHeaders || {}),
@@ -98,11 +100,14 @@ async function isStreamReachable(
       stream.url,
       customHeaders,
       referer,
-      3500,
+      2500,
       isMp4,
     );
     if (DEAD_STATUSES.has(masterRes.status)) return false;
-    if (isMp4) return true;
+    if (isMp4) {
+      void masterRes.body?.cancel().catch(() => {});
+      return true;
+    }
 
     const ct = (masterRes.headers.get("content-type") || "").toLowerCase();
     const rawBuf = Buffer.from(await masterRes.arrayBuffer());
@@ -135,7 +140,7 @@ async function isStreamReachable(
         firstVariant,
         customHeaders,
         referer,
-        3500,
+        2500,
         false,
       );
       if (DEAD_STATUSES.has(childRes.status)) return false;
@@ -156,7 +161,7 @@ async function isStreamReachable(
       firstSegment,
       customHeaders,
       referer,
-      3000,
+      2000,
       true,
     );
     if (DEAD_STATUSES.has(segRes.status)) return false;
@@ -169,16 +174,39 @@ async function isStreamReachable(
   }
 }
 
-export async function GET(
+async function boundedProbe(
+  stream: any,
+  defaultHeaders?: Record<string, string>,
+): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    isStreamReachable(stream, defaultHeaders),
+    new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(true), 4500);
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+const FALLBACK_PROVIDERS = [
+  "anipm",
+  "reanime",
+  "anikoto",
+  "mkissa",
+  "animenosub",
+  "animegg",
+];
+
+async function fetchProviderWatch(
+  watchPath: string,
   req: NextRequest,
-  context: { params: Promise<{ slug: string[] }> },
-) {
+  timeoutMs: number,
+  skipProbe: boolean,
+): Promise<{ body: any | null; streams: any[]; error?: string }> {
+  const targetUrl = new URL(watchPath, req.url);
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const { slug } = await context.params;
-    const currentUrl = new URL(req.url);
-    const skipProbe = currentUrl.searchParams.get("raw") === "1";
-    const targetUrl = new URL(`/watch/${slug.join("/")}${currentUrl.search}`, req.url);
-    let timer: ReturnType<typeof setTimeout> | undefined;
     const res = await Promise.race([
       providerWorker.fetch(
         new Request(targetUrl.toString(), { headers: req.headers }),
@@ -187,53 +215,127 @@ export async function GET(
       new Promise<never>((_, reject) => {
         timer = setTimeout(
           () => reject(new Error("Watch provider timed out")),
-          18_000,
+          timeoutMs,
         );
       }),
     ]).finally(() => {
       if (timer) clearTimeout(timer);
     });
+
     if (!res.ok) {
       const errBody = await res.json().catch(() => ({}));
-      return NextResponse.json(
-        {
-          streams: [],
-          subtitles: [],
-          intro: { start: 0, end: 0 },
-          outro: { start: 0, end: 0 },
-          error: errBody?.error || `Provider returned ${res.status}`,
-        },
-        { status: 200, headers: CORS_PNA_HEADERS },
-      );
-    }
-
-    if (skipProbe) {
-      return res;
+      return {
+        body: null,
+        streams: [],
+        error: errBody?.error || `Provider returned ${res.status}`,
+      };
     }
 
     const body = await res.json().catch(() => null);
-    if (!body || !Array.isArray(body.streams) || body.streams.length === 0) {
+    if (!body || typeof body !== "object") {
+      return { body: null, streams: [] };
+    }
+
+    const rawStreams: any[] = Array.isArray(body.streams)
+      ? body.streams
+      : Array.isArray(body.sources)
+        ? body.sources
+        : [];
+
+    if (rawStreams.length === 0) {
+      return { body, streams: [] };
+    }
+
+    if (skipProbe) {
+      return { body, streams: rawStreams };
+    }
+
+    const hlsChecks = await Promise.all(
+      rawStreams.map((s: any) => boundedProbe(s, body.headers)),
+    );
+    const filteredStreams = rawStreams.filter((_: any, i: number) => hlsChecks[i]);
+    return { body, streams: filteredStreams };
+  } catch (error: any) {
+    if (timer) clearTimeout(timer);
+    return { body: null, streams: [], error: error?.message };
+  }
+}
+
+export async function GET(
+  req: NextRequest,
+  context: { params: Promise<{ slug: string[] }> },
+) {
+  try {
+    const { slug } = await context.params;
+    const currentUrl = new URL(req.url);
+    const skipProbe = currentUrl.searchParams.get("raw") === "1";
+    const strictMode = currentUrl.searchParams.get("strict") === "1";
+    const startedAt = Date.now();
+
+    const primary = await fetchProviderWatch(
+      `/watch/${slug.join("/")}${currentUrl.search}`,
+      req,
+      10_000,
+      skipProbe,
+    );
+
+    if (primary.streams.length > 0) {
       return NextResponse.json(
-        body || {
-          streams: [],
-          subtitles: [],
-          intro: { start: 0, end: 0 },
-          outro: { start: 0, end: 0 },
+        {
+          ...primary.body,
+          streams: primary.streams,
+          resolvedProvider: slug[0],
         },
         { status: 200, headers: CORS_PNA_HEADERS },
       );
     }
 
-    // Filter out confirmed dead/Cloudflare-403/segment-404 HLS streams before returning to client
-    const hlsChecks = await Promise.all(
-      body.streams.map((s: any) => isStreamReachable(s, body.headers)),
-    );
-    const filteredStreams = body.streams.filter((_: any, i: number) => hlsChecks[i]);
+    const reqProvider = slug[0];
+    const anilistId = slug[1];
+    const audio = slug[2];
+    const epSlug = slug[3];
+    const epNumMatch = epSlug?.match(/(\d+)$/);
+    const epNum = epNumMatch?.[1];
+
+    if (
+      !strictMode &&
+      reqProvider &&
+      anilistId &&
+      (audio === "sub" || audio === "dub") &&
+      epNum
+    ) {
+      for (const altProvider of FALLBACK_PROVIDERS) {
+        if (altProvider === reqProvider) continue;
+        if (Date.now() - startedAt > 25_000) break;
+
+        const altResult = await fetchProviderWatch(
+          `/watch/${altProvider}/${anilistId}/${audio}/${altProvider}-${epNum}`,
+          req,
+          9_000,
+          skipProbe,
+        );
+        if (altResult.streams.length > 0) {
+          return NextResponse.json(
+            {
+              ...altResult.body,
+              streams: altResult.streams,
+              resolvedProvider: altProvider,
+            },
+            { status: 200, headers: CORS_PNA_HEADERS },
+          );
+        }
+      }
+    }
 
     return NextResponse.json(
       {
-        ...body,
-        streams: filteredStreams,
+        ...(primary.body || {
+          subtitles: [],
+          intro: { start: 0, end: 0 },
+          outro: { start: 0, end: 0 },
+        }),
+        streams: [],
+        error: primary.error || "No reachable streams available",
       },
       { status: 200, headers: CORS_PNA_HEADERS },
     );

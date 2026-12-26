@@ -21,7 +21,7 @@ export interface IEpisodeSource {
   intro: Intro;
   outro: Outro;
   sources: Source[];
-  embedUrl?: string;
+  resolvedProvider?: string;
   anilistID: number;
   malID: number;
 }

@@ -156,13 +156,13 @@ function buildSourceUrl(origin, path, fileId) {
 }
 
 async function fetchText(fetchImpl, url, headers) {
-  const response = await fetchImpl(url, { headers });
+  const response = await fetchImpl(url, { headers, signal: AbortSignal.timeout(5500) });
   if (!response.ok) throw new Error(`MegaPlay HTTP ${response.status}: ${url}`);
   return response.text();
 }
 
 async function fetchJson(fetchImpl, url, headers) {
-  const response = await fetchImpl(url, { headers });
+  const response = await fetchImpl(url, { headers, signal: AbortSignal.timeout(5500) });
   if (!response.ok) throw new Error(`MegaPlay HTTP ${response.status}: ${url}`);
   return response.json();
 }
@@ -187,7 +187,7 @@ export async function extractMegaPlayDetails(embedUrl, { fetchImpl = fetch, user
     try { return await fetchText(fetchImpl, url, { "User-Agent": userAgent, "Referer": pageUrl.href }); } catch { return null; }
   }));
   const script = scripts.find((value) => /getSources/i.test(value) && /AES-CBC/i.test(value));
-  const signingScript = scripts.find((value) => value.includes("[a-f0-9]{32}") && value.includes("token="));
+  const signingScript = scripts.find((value) => value && ((value.includes("[a-f0-9]{32}") && value.includes("token=")) || /CDN_TOKEN_SECRET/.test(value)));
   if (!script) throw new Error(`MegaPlay client script not found: ${embedUrl}`);
   const { legacy, modern } = getMegaPlayRoutes(script);
   if (!legacy && !modern) throw new Error(`MegaPlay source routes not found: ${embedUrl}`);
@@ -201,7 +201,8 @@ export async function extractMegaPlayDetails(embedUrl, { fetchImpl = fetch, user
     modern ? fetchJson(fetchImpl, buildSourceUrl(pageUrl.origin, modern, fileId), sourceHeaders).catch(() => null) : null,
     legacy ? fetchJson(fetchImpl, buildSourceUrl(pageUrl.origin, legacy, fileId), sourceHeaders).catch(() => null) : null,
   ]);
-  const signingKey = signingScript ? getMegaPlaySigningKey(signingScript) : null;
+  const directSecret = signingScript?.match(/CDN_TOKEN_SECRET\s*=\s*["']([^"']+)["']/)?.[1] ?? null;
+  const signingKey = directSecret ?? (signingScript ? getMegaPlaySigningKey(signingScript) : null);
   const modernUrl = signMegaPlayUrl(
     modernData?.sources?.file ?? decryptMegaPlaySource(modernData?.enc, script),
     signingKey

@@ -19,44 +19,54 @@ async function getSession(name, browser, os) {
   return current;
 }
 
+export async function resetWreqSession(name = "default", browser = "chrome_149", os = "windows") {
+  const key = sessionKey(name, browser, os);
+  const current = sessions.get(key);
+  sessions.delete(key);
+  if (current) {
+    try {
+      const client = await current;
+      await client.close();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function raceTimeout(promise, timeoutMs) {
+  if (!timeoutMs || timeoutMs <= 0) return promise;
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`Request timed out after ${timeoutMs}ms`)), timeoutMs);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
 export async function wreqFetch(url, options = {}) {
   const {
     session = "default",
     browser = "chrome_149",
     os = "windows",
     warm = [],
+    timeoutMs = 7000,
     ...request
   } = options;
 
-  const companionBase =
-    typeof process !== "undefined" ? process.env?.COMPANION_PROXY_URL : "";
-  if (companionBase) {
-    try {
-      const fetchEndpoint = new URL("/fetch", companionBase);
-      fetchEndpoint.searchParams.set("url", url);
-      if (request.headers && typeof request.headers === "object") {
-        fetchEndpoint.searchParams.set("headers", JSON.stringify(request.headers));
-      }
-      const res = await fetch(fetchEndpoint.toString(), {
-        method: request.method ?? "GET",
-        body: request.body,
-      });
-      if (res.ok) return res;
-    } catch {
-      // Fall back to direct wreq-js session
-    }
-  }
-
   const client = await getSession(session, browser, os);
   for (const item of warm) {
-    await client.fetch(item.url, {
-      method: item.method ?? "GET",
-      headers: item.headers,
-      body: item.body,
-      redirect: item.redirect ?? "follow",
-    });
+    await raceTimeout(
+      client.fetch(item.url, {
+        method: item.method ?? "GET",
+        headers: item.headers,
+        body: item.body,
+        redirect: item.redirect ?? "follow",
+      }),
+      timeoutMs,
+    );
   }
-  return client.fetch(url, request);
+  return raceTimeout(client.fetch(url, request), timeoutMs);
 }
 
 export async function closeWreqSessions() {

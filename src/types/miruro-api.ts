@@ -312,4 +312,5 @@ export interface WatchSourcesResponse {
   intro?: SkipInterval;
   outro?: SkipInterval;
   headers?: Record<string, string>;
+  resolvedProvider?: string;
 }

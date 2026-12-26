@@ -2,7 +2,9 @@ import providerWorker from "@/lib/providers/index.js";
 import { CORS_PNA_HEADERS } from "@/lib/hls-proxy";
 import { NextRequest, NextResponse } from "next/server";
 
+export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
 export async function GET(
   req: NextRequest,
@@ -44,13 +46,44 @@ export async function GET(
       );
     }
 
+    // Count total episode rows so large shows (e.g. One Piece) stay safely under Vercel's 4.5MB payload limit
+    let totalEpisodeEntries = 0;
+    if (data.providers && typeof data.providers === "object") {
+      for (const value of Object.values(data.providers as Record<string, any>)) {
+        totalEpisodeEntries += value?.episodes?.sub?.length || 0;
+        totalEpisodeEntries += value?.episodes?.dub?.length || 0;
+      }
+    }
+    const trimHeavyFields = totalEpisodeEntries > 150;
+    const compactEpList = (list: any[]) =>
+      trimHeavyFields
+        ? list.map((ep) => ({
+            id: ep.id,
+            number: ep.number,
+            title: ep.title,
+            ...(ep.filler ? { filler: true } : {}),
+          }))
+        : list;
+
     // Deduplicate top-level provider mirrors when `providers` already holds them
-    // and strip bulky stack traces from error payloads (shrinks One Piece from ~7.3MB to ~2.9MB).
+    // and strip bulky stack traces / large synopses from large catalogs.
     const cleanProviders: Record<string, any> = {};
     if (data.providers && typeof data.providers === "object") {
       for (const [name, value] of Object.entries(data.providers as Record<string, any>)) {
         if (value && typeof value === "object" && "error" in value) {
           cleanProviders[name] = { error: value.error };
+        } else if (value?.episodes) {
+          cleanProviders[name] = {
+            ...value,
+            episodes: {
+              sub: Array.isArray(value.episodes.sub)
+                ? compactEpList(value.episodes.sub)
+                : [],
+              dub: Array.isArray(value.episodes.dub)
+                ? compactEpList(value.episodes.dub)
+                : [],
+            },
+          };
         } else {
           cleanProviders[name] = value;
         }

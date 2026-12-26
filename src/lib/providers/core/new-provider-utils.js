@@ -13,6 +13,7 @@ export async function fetchHtml(url, headers = {}) {
       "Accept-Language": "en-US,en;q=0.9",
       ...headers,
     },
+    signal: AbortSignal.timeout(5500),
   });
   if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${url}`);
   return res.text();

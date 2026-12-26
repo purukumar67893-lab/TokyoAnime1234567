@@ -74,9 +74,10 @@ async function scrapeEmbeds(epUrl) {
       embedUrl = decoded.match(/src=["']([^"']+)["']/i)?.[1] ?? null;
     } catch { continue; }
     if (!embedUrl) continue;
-    const embedOrigin = (() => { try { const u = new URL(embedUrl.startsWith("//") ? `https:${embedUrl}` : embedUrl); return `${u.protocol}//${u.host}/`; } catch { return epUrl; } })();
+    const normalizedUrl = embedUrl.startsWith("//") ? `https:${embedUrl}` : embedUrl;
+    const embedOrigin = (() => { try { const u = new URL(normalizedUrl); return `${u.protocol}//${u.host}/`; } catch { return epUrl; } })();
     streams.push({
-      url: embedUrl,
+      url: normalizedUrl,
       type: "embed",
       server: serverName,
       referer: embedOrigin,
@@ -86,9 +87,10 @@ async function scrapeEmbeds(epUrl) {
   }
   if (streams.length === 0) {
     for (const m of html.matchAll(/<iframe[^>]+src=["']([^"']+)["'][^>]*>/gi)) {
-      const src = m[1];
+      const rawSrc = m[1];
+      const src = rawSrc.startsWith("//") ? `https:${rawSrc}` : rawSrc;
       if (/vidmoly|vtbe|streamtape|dood|filemoon|upn\.one|bysesa/i.test(src)) {
-        const embedOrigin = (() => { try { const u = new URL(src.startsWith("//") ? `https:${src}` : src); return `${u.protocol}//${u.host}/`; } catch { return epUrl; } })();
+        const embedOrigin = (() => { try { const u = new URL(src); return `${u.protocol}//${u.host}/`; } catch { return epUrl; } })();
         streams.push({ url: src, type: "embed", server: "Direct", referer: embedOrigin, priority: 2, isActive: true });
         break;
       }

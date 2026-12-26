@@ -8,28 +8,13 @@ const KitsunePlayer = dynamic(() => import("@/components/kitsune-player"), {
   ssr: false,
 });
 import { useGetEpisodeData } from "@/query/get-episode-data";
-import {
-  Captions,
-  Mic,
-  AlertCircle,
-  Tv,
-  ShieldCheck,
-  Download,
-  ExternalLink,
-} from "lucide-react";
+import { Captions, Mic, AlertCircle, RotateCcw } from "lucide-react";
 import { Switch } from "@/components/ui/switch";
 import { useSearchParams } from "next/navigation";
 import { Button } from "@/components/ui/button";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 
 import { useGetAllEpisodes } from "@/query/get-all-episodes";
-import useBookMarks from "@/hooks/use-get-bookmark";
-import { useGetSourceAvailable } from "@/query/get-source-available";
-import {
-  COMPANION_DOWNLOAD_URL,
-  COMPANION_UI_URL,
-  detectLocalProxy,
-} from "@/lib/local-proxy";
 
 const VideoPlayerSection = () => {
   const searchParams = useSearchParams();
@@ -38,15 +23,13 @@ const VideoPlayerSection = () => {
   const episodeIdParam = searchParams.get("episode") || "";
   const { selectedEpisode, setSelectedEpisode, anime } = useAnimeStore();
 
-  const { data: isSourceAvailable } = useGetSourceAvailable();
   const { data: allEpisodesData, isLoading: isLoadingEpisodes } =
     useGetAllEpisodes(animeIdParam);
 
-  const [localProxyActive, setLocalProxyActive] = useState<boolean>(false);
-
-  useEffect(() => {
-    detectLocalProxy().then(setLocalProxyActive);
-  }, []);
+  const [failedEpisodeIds, setFailedEpisodeIds] = useState<Set<string>>(
+    new Set(),
+  );
+  const [noStreamsAvailable, setNoStreamsAvailable] = useState<boolean>(false);
 
   // Match episode number from ?ep= parameter if present
   const targetEpByNumber =
@@ -55,18 +38,36 @@ const VideoPlayerSection = () => {
       : null;
 
   // Resolve active episode ID prioritizing selectedEpisode or ?ep= parameter
-  const activeEpisodeId =
+  const rawActiveEpisodeId =
     selectedEpisode ||
     targetEpByNumber?.episodeId ||
     episodeIdParam ||
     allEpisodesData?.episodes?.[0]?.episodeId ||
     "";
 
+  const [autoSkip, setAutoSkip] = useState<boolean>(true);
+  const [preferredCategory, setPreferredCategory] = useState<"sub" | "dub">(
+    "sub",
+  );
+
+  const fallbackEpNumFromRaw =
+    Number(rawActiveEpisodeId) ||
+    targetEpByNumber?.number ||
+    Number(epParam) ||
+    1;
+  const activeEpisodeId = rawActiveEpisodeId.includes("watch/")
+    ? rawActiveEpisodeId
+    : animeIdParam && !isLoadingEpisodes
+      ? `watch/anipm/${animeIdParam}/${preferredCategory}/anipm-${fallbackEpNumFromRaw}`
+      : rawActiveEpisodeId;
+
   // Sync selectedEpisode in store when ?ep= parameter changes
   useEffect(() => {
     if (!targetEpByNumber?.episodeId) return;
     const parts = (selectedEpisode || "").replace(/^\//, "").split("/");
-    const selEpNum = parts[4] ? Number(parts[4].split("-").pop()) : Number(selectedEpisode);
+    const selEpNum = parts[4]
+      ? Number(parts[4].split("-").pop())
+      : Number(selectedEpisode);
     if (!selectedEpisode || selEpNum !== targetEpByNumber.number) {
       const providers = allEpisodesData?.rawResponse?.providers || {};
       const curProv = parts[1];
@@ -77,7 +78,7 @@ const VideoPlayerSection = () => {
           )
         : null;
       setSelectedEpisode(matchInCurProv?.id || targetEpByNumber.episodeId);
-      setUseFallback(false);
+      setNoStreamsAvailable(false);
     }
   }, [
     targetEpByNumber?.episodeId,
@@ -87,25 +88,14 @@ const VideoPlayerSection = () => {
     setSelectedEpisode,
   ]);
 
-  const [useFallback, setUseFallback] = useState<boolean>(false);
-  const [failedEpisodeIds, setFailedEpisodeIds] = useState<Set<string>>(new Set());
-
-  const { data: episodeData, isLoading: isLoadingData } = useGetEpisodeData(
+  const {
+    data: episodeData,
+    isLoading: isLoadingData,
+    refetch: refetchEpisodeData,
+  } = useGetEpisodeData(
     activeEpisodeId,
-    !useFallback && activeEpisodeId.includes("watch/"),
+    !noStreamsAvailable && activeEpisodeId.includes("watch/"),
   );
-
-  const [autoSkip, setAutoSkip] = useState<boolean>(true);
-  const [preferredCategory, setPreferredCategory] = useState<"sub" | "dub">("sub");
-
-  const { createOrUpdateBookMark, syncWatchProgress } = useBookMarks({
-    animeID: animeIdParam,
-    populate: false,
-  });
-
-  const fallbackBookmarkIdRef = React.useRef<string | null>(null);
-  const fallbackWatchedRecordIdRef = React.useRef<string | null>(null);
-  const lastSyncedTimeRef = React.useRef<number>(0);
 
   useEffect(() => {
     const storedSkip = localStorage.getItem("autoSkip");
@@ -136,10 +126,19 @@ const VideoPlayerSection = () => {
   }, [allEpisodesData?.availableProviders, rawProviders]);
 
   // Cleanly extract active provider, category, and episode number
-  const cleanParts = activeEpisodeId.replace(/^\//, "").split("/");
+  const cleanParts = React.useMemo(
+    () => activeEpisodeId.replace(/^\//, "").split("/"),
+    [activeEpisodeId],
+  );
   const currentProviderName = cleanParts[1] || providerNames[0] || "";
+  const effectiveProviderName =
+    episodeData?.resolvedProvider || currentProviderName;
   const activeCategory: "sub" | "dub" =
-    cleanParts[3] === "dub" ? "dub" : preferredCategory;
+    cleanParts[3] === "dub"
+      ? "dub"
+      : cleanParts[3] === "sub"
+        ? "sub"
+        : preferredCategory;
 
   const parsedEpFromSlug = cleanParts[4]
     ? Number(cleanParts[4].split("-").pop())
@@ -151,14 +150,21 @@ const VideoPlayerSection = () => {
       ? parsedEpFromSlug
       : Number(epParam) || 1);
 
-  // Reset failed providers when switching to a different episode number
+  // Reset failed providers when switching to a different episode number or anime
   useEffect(() => {
     setFailedEpisodeIds(new Set());
+    setNoStreamsAvailable(false);
   }, [currentEpNumber, animeIdParam]);
 
   // Synchronize activeEpisodeId category with preferredCategory ("sub" or "dub")
   useEffect(() => {
-    if (!providerNames.length || !activeEpisodeId.includes("watch/")) return;
+    if (
+      noStreamsAvailable ||
+      !providerNames.length ||
+      !activeEpisodeId.includes("watch/")
+    ) {
+      return;
+    }
 
     const slugCategory = cleanParts[3] === "dub" ? "dub" : "sub";
     if (slugCategory !== preferredCategory) {
@@ -167,39 +173,48 @@ const VideoPlayerSection = () => {
         const targetEp = pData.find(
           (ep: any) => Number(ep.number) === currentEpNumber,
         );
-        if (targetEp?.id) {
+        if (targetEp?.id && !failedEpisodeIds.has(targetEp.id)) {
           setSelectedEpisode(targetEp.id);
           break;
         }
       }
     }
   }, [
+    noStreamsAvailable,
     currentEpNumber,
     preferredCategory,
     providerNames,
     rawProviders,
     activeEpisodeId,
     cleanParts,
+    failedEpisodeIds,
     setSelectedEpisode,
   ]);
 
-  // Try next available provider when current provider fails or returns 0 streams
-  const tryNextProviderOrFallback = React.useCallback(() => {
+  // Cascade across all available providers in current category, then alternate audio, before showing error
+  const tryNextProvider = React.useCallback(() => {
     const nextFailed = new Set(failedEpisodeIds);
     if (activeEpisodeId) nextFailed.add(activeEpisodeId);
     setFailedEpisodeIds(nextFailed);
 
-    for (const pName of providerNames) {
-      const pData = rawProviders[pName]?.episodes?.[activeCategory] || [];
-      const candidate = pData.find(
-        (ep: any) => Number(ep.number) === currentEpNumber,
-      );
-      if (candidate?.id && !nextFailed.has(candidate.id)) {
-        setSelectedEpisode(candidate.id);
-        return;
+    const categoriesToTry: Array<"sub" | "dub"> =
+      activeCategory === "dub" ? ["dub", "sub"] : ["sub", "dub"];
+
+    for (const cat of categoriesToTry) {
+      for (const pName of providerNames) {
+        const pData = rawProviders[pName]?.episodes?.[cat] || [];
+        const candidate = pData.find(
+          (ep: any) => Number(ep.number) === currentEpNumber,
+        );
+        if (candidate?.id && !nextFailed.has(candidate.id)) {
+          setNoStreamsAvailable(false);
+          setSelectedEpisode(candidate.id);
+          return;
+        }
       }
     }
-    setUseFallback(true);
+
+    setNoStreamsAvailable(true);
   }, [
     failedEpisodeIds,
     activeEpisodeId,
@@ -213,127 +228,31 @@ const VideoPlayerSection = () => {
   // Auto-advance if non-loading episodeData returned 0 playable sources
   useEffect(() => {
     if (
-      !useFallback &&
+      !noStreamsAvailable &&
       !isLoadingData &&
       activeEpisodeId.includes("watch/") &&
       episodeData &&
       (!episodeData.sources || episodeData.sources.length === 0)
     ) {
-      tryNextProviderOrFallback();
+      tryNextProvider();
     }
   }, [
-    useFallback,
+    noStreamsAvailable,
     isLoadingData,
     activeEpisodeId,
     episodeData,
-    tryNextProviderOrFallback,
-  ]);
-
-  const isFallbackActive =
-    useFallback ||
-    !activeEpisodeId.includes("watch/") ||
-    (!isLoadingData && (!episodeData || !episodeData.sources?.length));
-
-  // Listen to postMessage events from Fallback Player iframe (megaplay.buzz)
-  useEffect(() => {
-    fallbackWatchedRecordIdRef.current = null;
-    lastSyncedTimeRef.current = 0;
-
-    if (!isFallbackActive || !animeIdParam || !activeEpisodeId) return;
-
-    let isMounted = true;
-
-    const initBookmark = async () => {
-      const animeName = anime?.anime?.info?.name || "Anime";
-      const poster = anime?.anime?.info?.poster || "";
-      const bId = await createOrUpdateBookMark(
-        animeIdParam,
-        animeName,
-        poster,
-        "watching",
-        false,
-      );
-      if (isMounted) {
-        fallbackBookmarkIdRef.current = bId;
-      }
-    };
-
-    initBookmark();
-
-    const handleIframeMessage = async (event: MessageEvent) => {
-      let data = event.data;
-      if (typeof data === "string") {
-        try {
-          data = JSON.parse(data);
-        } catch {
-          return;
-        }
-      }
-
-      if (!data || typeof data !== "object") return;
-
-      let currentTime: number | null = null;
-      let duration: number | null = null;
-
-      if (typeof data.currentTime === "number") {
-        currentTime = data.currentTime;
-      } else if (typeof data.time === "number") {
-        currentTime = data.time;
-      }
-
-      if (typeof data.duration === "number") {
-        duration = data.duration;
-      }
-
-      const isComplete = data.event === "complete";
-
-      if (currentTime !== null && duration !== null && duration > 0) {
-        const now = Math.floor(currentTime);
-        if (isComplete || Math.abs(now - lastSyncedTimeRef.current) >= 10) {
-          lastSyncedTimeRef.current = now;
-
-          if (fallbackBookmarkIdRef.current) {
-            const recordId = await syncWatchProgress(
-              fallbackBookmarkIdRef.current,
-              fallbackWatchedRecordIdRef.current,
-              {
-                episodeId: activeEpisodeId,
-                episodeNumber: Number(currentEpNumber) || 1,
-                current: currentTime,
-                duration: duration,
-              },
-            );
-            if (recordId && isMounted) {
-              fallbackWatchedRecordIdRef.current = recordId;
-            }
-          }
-        }
-      }
-    };
-
-    window.addEventListener("message", handleIframeMessage);
-    return () => {
-      isMounted = false;
-      window.removeEventListener("message", handleIframeMessage);
-    };
-  }, [
-    isFallbackActive,
-    activeEpisodeId,
-    animeIdParam,
-    anime,
-    currentEpNumber,
-    createOrUpdateBookMark,
-    syncWatchProgress,
+    tryNextProvider,
   ]);
 
   const handleProviderSelect = (pName: string, category: "sub" | "dub") => {
     setPreferredCategory(category);
     localStorage.setItem("preferredCategory", category);
-    setUseFallback(false);
+    setNoStreamsAvailable(false);
 
     const pData = rawProviders[pName]?.episodes?.[category] || [];
     const targetEp =
-      pData.find((ep: any) => Number(ep.number) === currentEpNumber) || pData[0];
+      pData.find((ep: any) => Number(ep.number) === currentEpNumber) ||
+      pData[0];
     if (targetEp?.id) {
       setFailedEpisodeIds((prev) => {
         const next = new Set(prev);
@@ -344,7 +263,29 @@ const VideoPlayerSection = () => {
     }
   };
 
-  if (!activeEpisodeId || isLoadingEpisodes || (isLoadingData && !useFallback)) {
+  const handleRetry = () => {
+    setFailedEpisodeIds(new Set());
+    setNoStreamsAvailable(false);
+    const firstSubOrDub =
+      providerNames
+        .flatMap((pName) => rawProviders[pName]?.episodes?.[activeCategory] || [])
+        .find((ep: any) => Number(ep.number) === currentEpNumber) ||
+      providerNames
+        .flatMap((pName) => rawProviders[pName]?.episodes?.sub || [])
+        .find((ep: any) => Number(ep.number) === currentEpNumber);
+
+    if (firstSubOrDub?.id && firstSubOrDub.id !== activeEpisodeId) {
+      setSelectedEpisode(firstSubOrDub.id);
+    } else {
+      void refetchEpisodeData();
+    }
+  };
+
+  if (
+    !activeEpisodeId ||
+    isLoadingEpisodes ||
+    (isLoadingData && !noStreamsAvailable)
+  ) {
     return (
       <div className="h-auto aspect-video lg:max-h-[calc(100vh-150px)] min-h-[20vh] sm:min-h-[30vh] md:min-h-[40vh] lg:min-h-[60vh] w-full animate-pulse bg-slate-800 rounded-xl"></div>
     );
@@ -369,26 +310,13 @@ const VideoPlayerSection = () => {
     ? Math.floor((nextAiring.timeUntilAiring % 86400) / 3600)
     : 0;
 
-  const fallbackAnimeId = animeIdParam || anime?.anime?.info?.id || "1";
-  const fallbackEpId = currentEpNumber || "1";
-  const fallbackSrc =
-    episodeData?.embedUrl ||
-    `https://megaplay.buzz/stream/ani/${fallbackAnimeId}/${fallbackEpId}/${activeCategory}`;
+  const hasPlayableSources =
+    !noStreamsAvailable &&
+    Boolean(episodeData?.sources && episodeData.sources.length > 0);
 
   return (
     <div className="flex flex-col gap-3 w-full">
-      {isFallbackActive || !episodeData ? (
-        <div className="relative w-full h-auto aspect-video min-h-[20vh] sm:min-h-[30vh] md:min-h-[40vh] lg:min-h-[60vh] max-h-[500px] lg:max-h-[calc(100vh-150px)] bg-black overflow-hidden rounded-xl border border-slate-800">
-          <iframe
-            key={`${fallbackAnimeId}-${fallbackEpId}-${activeCategory}`}
-            src={fallbackSrc}
-            width="100%"
-            height="100%"
-            allowFullScreen
-            className="w-full h-full border-0"
-          ></iframe>
-        </div>
-      ) : (
+      {hasPlayableSources && episodeData ? (
         <KitsunePlayer
           key={`${activeEpisodeId}-${episodeData.sources?.[0]?.url}`}
           episodeInfo={episodeData}
@@ -412,8 +340,43 @@ const VideoPlayerSection = () => {
           }}
           subOrDub={activeCategory}
           autoSkip={autoSkip}
-          onError={tryNextProviderOrFallback}
+          onError={tryNextProvider}
         />
+      ) : (
+        <div className="relative w-full h-auto aspect-video min-h-[20vh] sm:min-h-[30vh] md:min-h-[40vh] lg:min-h-[60vh] max-h-[500px] lg:max-h-[calc(100vh-150px)] bg-slate-950 overflow-hidden rounded-xl border border-slate-800 flex flex-col items-center justify-center p-6 text-center gap-4">
+          <AlertCircle className="h-10 w-10 text-amber-400" />
+          <div className="max-w-md space-y-1">
+            <h3 className="text-base sm:text-lg font-semibold text-white">
+              Stream Unavailable on Current Server
+            </h3>
+            <p className="text-xs sm:text-sm text-slate-400">
+              All configured servers for Episode {currentEpNumber} returned no
+              playable video stream. Try retrying or picking another server
+              below.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            <Button
+              size="sm"
+              onClick={handleRetry}
+              className="bg-sky-500 hover:bg-sky-400 text-zinc-950 font-semibold text-xs px-4 h-8 inline-flex items-center gap-1.5"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              Retry Playback
+            </Button>
+            {subProvidersForEp.slice(0, 3).map((pName) => (
+              <Button
+                key={`retry-sub-${pName}`}
+                size="sm"
+                variant="outline"
+                onClick={() => handleProviderSelect(pName, "sub")}
+                className="uppercase font-bold text-xs h-8 border-slate-700 bg-slate-900 hover:bg-slate-800 text-gray-200"
+              >
+                {pName} (SUB)
+              </Button>
+            ))}
+          </div>
+        </div>
       )}
 
       <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-4 w-full p-5 bg-[#0f172a] border border-slate-800 rounded-xl">
@@ -426,8 +389,8 @@ const VideoPlayerSection = () => {
               </p>
               {subProvidersForEp.map((pName) => {
                 const isActive =
-                  !isFallbackActive &&
-                  currentProviderName.toLowerCase() === pName.toLowerCase() &&
+                  hasPlayableSources &&
+                  effectiveProviderName.toLowerCase() === pName.toLowerCase() &&
                   activeCategory === "sub";
 
                 return (
@@ -456,8 +419,8 @@ const VideoPlayerSection = () => {
               </p>
               {dubProvidersForEp.map((pName) => {
                 const isActive =
-                  !isFallbackActive &&
-                  currentProviderName.toLowerCase() === pName.toLowerCase() &&
+                  hasPlayableSources &&
+                  effectiveProviderName.toLowerCase() === pName.toLowerCase() &&
                   activeCategory === "dub";
 
                 return (
@@ -480,84 +443,16 @@ const VideoPlayerSection = () => {
         </div>
 
         <div className="flex flex-wrap items-center gap-3 text-sm shrink-0 self-start md:self-auto">
-          {localProxyActive && (
-            <a
-              href={COMPANION_UI_URL}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium bg-emerald-950/60 text-emerald-300 border border-emerald-800/60 hover:bg-emerald-900/60 transition-colors"
-            >
-              <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
-              Companion Active
-              <ExternalLink className="h-3 w-3 opacity-75" />
-            </a>
-          )}
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() => {
-              if (isFallbackActive && subProvidersForEp.length > 0) {
-                handleProviderSelect(subProvidersForEp[0], "sub");
-              } else {
-                setUseFallback(true);
-              }
-            }}
-            className="h-8 px-3 text-xs border-slate-700 bg-slate-800/80 hover:bg-slate-700 text-gray-200 flex items-center gap-1.5"
-          >
-            <Tv className="h-3.5 w-3.5 text-yellow-400" />
-            {isFallbackActive && subProvidersForEp.length > 0
-              ? "Switch to Primary Player"
-              : "Switch to Fallback Player"}
-          </Button>
-          {!isFallbackActive && (
-            <div className="flex flex-row items-center space-x-2">
-              <Switch
-                checked={autoSkip}
-                onCheckedChange={(e) => onHandleAutoSkipChange(e)}
-                id="auto-skip"
-              />
-              <p>Auto Skip</p>
-            </div>
-          )}
+          <div className="flex flex-row items-center space-x-2">
+            <Switch
+              checked={autoSkip}
+              onCheckedChange={(e) => onHandleAutoSkipChange(e)}
+              id="auto-skip"
+            />
+            <p>Auto Skip</p>
+          </div>
         </div>
       </div>
-
-      {isFallbackActive && (
-        <Alert
-          variant="destructive"
-          className="border-amber-800/80 bg-amber-950/40 text-amber-200 rounded-xl"
-        >
-          <AlertCircle className="h-4 w-4 text-amber-400" />
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 w-full">
-            <div>
-              <AlertTitle className="font-bold">
-                Fallback Video Player Activated
-              </AlertTitle>
-              <AlertDescription className="text-xs text-amber-200/80 mt-1">
-                The primary video player is unavailable for this stream.
-                Download the{" "}
-                <strong className="text-amber-100">TokyoAnime Companion</strong>{" "}
-                app for a smooth, ad-free experience in the primary player.
-              </AlertDescription>
-            </div>
-            <Button
-              asChild
-              size="sm"
-              className="shrink-0 bg-sky-500 hover:bg-sky-400 text-zinc-950 font-semibold text-xs px-3.5 h-8 shadow-sm"
-            >
-              <a
-                href={COMPANION_DOWNLOAD_URL}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5"
-              >
-                <Download className="h-3.5 w-3.5" />
-                Download Companion App
-              </a>
-            </Button>
-          </div>
-        </Alert>
-      )}
 
       {nextAiring && nextAiring.timeUntilAiring > 0 && (
         <Alert className="border-indigo-800/80 bg-indigo-950/40 text-indigo-200 rounded-xl">

@@ -5,7 +5,6 @@ import {
   MediaFull,
   MediaList,
   PaginatedResponse,
-  ProviderEpisodeItem,
   ScheduleItem,
   SearchSuggestionsResponse,
   WatchSourcesResponse,
@@ -624,36 +623,13 @@ export async function fetchEpisodes(id: number): Promise<EpisodeResponse> {
     }
   });
 
-  const buildProviderList = (
-    provider: string,
-    category: "sub" | "dub",
-  ): ProviderEpisodeItem[] =>
-    Array.from({ length: airedCount }, (_, i) => {
-      const epNum = i + 1;
-      const meta = titleByEpNum.get(epNum);
-      return {
-        id: `watch/${provider}/${id}/${category}/${epNum}`,
-        number: epNum,
-        title: meta?.title || `Episode ${epNum}`,
-        image: meta?.image,
-        filler: false,
-      };
-    });
-
   return {
     mappings: {
       anilistId: id,
       malId: media?.idMal || undefined,
       nextAiringEpisode: media?.nextAiringEpisode || null,
     },
-    providers: {
-      megaplay: {
-        episodes: {
-          sub: buildProviderList("megaplay", "sub"),
-          dub: [],
-        },
-      },
-    },
+    providers: {},
   };
 }
 

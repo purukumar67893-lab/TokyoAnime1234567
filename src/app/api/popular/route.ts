@@ -1,6 +1,9 @@
 import { CACHE_HEADERS, fetchMediaPage } from "@/lib/anilist";
 import { NextRequest, NextResponse } from "next/server";
 
+export const runtime = "nodejs";
+export const maxDuration = 30;
+
 export async function GET(req: NextRequest) {
   try {
     const { searchParams } = req.nextUrl;

@@ -1,5 +1,16 @@
-export const DOMAIN_URI = `${process.env.NODE_ENV === "production" ? "https" : "http"
-  }://${process.env.DOMAIN_URL || "localhost:3000"}`;
+const resolvedHost =
+  process.env.DOMAIN_URL ||
+  process.env.VERCEL_PROJECT_PRODUCTION_URL ||
+  process.env.VERCEL_URL ||
+  "localhost:3000";
+
+const isLocalHost =
+  resolvedHost.startsWith("localhost") ||
+  resolvedHost.startsWith("127.0.0.1");
+
+export const DOMAIN_URI = resolvedHost.startsWith("http")
+  ? resolvedHost
+  : `${isLocalHost ? "http" : "https"}://${resolvedHost}`;
 
 export const BASE_URI = DOMAIN_URI + "/api";
 export const NEWS_URI = DOMAIN_URI + "/api/news/ann";

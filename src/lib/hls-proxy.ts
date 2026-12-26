@@ -94,6 +94,7 @@ export function unwrapFlixImageSegment(bodyBuffer: Buffer): {
 export async function handleHlsProxyRequest(
   requestUrl: string,
   proxyPathPrefix: string = "/api/proxy",
+  incomingHeaders?: Headers,
 ): Promise<Response> {
   const parsedReqUrl = new URL(requestUrl, "http://localhost");
   const searchParams = parsedReqUrl.searchParams;
@@ -113,6 +114,7 @@ export async function handleHlsProxyRequest(
   const refererParam = searchParams.get("referer") || "";
   const headersParam = searchParams.get("headers") || "";
   const playlistKey = searchParams.get("playlist_key") || "";
+  const incomingRange = incomingHeaders?.get("range") || "";
 
   if (!targetUrl) {
     return new Response("Missing url parameter", {
@@ -125,42 +127,40 @@ export async function handleHlsProxyRequest(
     .update(`${proxyPathPrefix}|${targetUrl}|${refererParam}|${headersParam}|${playlistKey}`)
     .digest("hex")}`;
 
-  const cachedRaw = await redisGet(cacheKey);
-  if (cachedRaw) {
-    try {
-      const parsed = JSON.parse(cachedRaw) as CachedProxyPayload;
-      if (parsed?.bodyBase64 && parsed?.contentType) {
-        return new Response(new Uint8Array(Buffer.from(parsed.bodyBase64, "base64")), {
-          status: 200,
-          headers: {
-            ...CORS_PNA_HEADERS,
-            "Content-Type": parsed.contentType,
-            "Cache-Control": parsed.cacheControl || "public, max-age=1800",
-          },
-        });
+  if (!incomingRange) {
+    const cachedRaw = await redisGet(cacheKey);
+    if (cachedRaw) {
+      try {
+        const parsed = JSON.parse(cachedRaw) as CachedProxyPayload;
+        if (parsed?.bodyBase64 && parsed?.contentType) {
+          return new Response(new Uint8Array(Buffer.from(parsed.bodyBase64, "base64")), {
+            status: 200,
+            headers: {
+              ...CORS_PNA_HEADERS,
+              "Content-Type": parsed.contentType,
+              "Cache-Control": parsed.cacheControl || "public, max-age=1800",
+            },
+          });
+        }
+      } catch {
+        // Fall through on malformed cache entry
       }
-    } catch {
-      // Fall through on malformed cache entry
+    }
+
+    if (proxyInflight.has(cacheKey)) {
+      try {
+        const shared = await proxyInflight.get(cacheKey)!;
+        return new Response(new Uint8Array(shared.body), {
+          status: shared.status,
+          headers: shared.headers,
+        });
+      } catch {
+        // Fall through if shared request failed
+      }
     }
   }
 
-  if (proxyInflight.has(cacheKey)) {
-    try {
-      const shared = await proxyInflight.get(cacheKey)!;
-      return new Response(new Uint8Array(shared.body), {
-        status: shared.status,
-        headers: shared.headers,
-      });
-    } catch {
-      // Fall through if shared request failed
-    }
-  }
-
-  const workPromise = (async (): Promise<{
-    status: number;
-    headers: Record<string, string>;
-    body: Uint8Array;
-  }> => {
+  const fetchUpstream = async () => {
     const targetUri = new URL(targetUrl);
     const origin = targetUri.origin;
 
@@ -203,6 +203,7 @@ export async function handleHlsProxyRequest(
       Accept: "*/*",
       "Accept-Language": "en-US,en;q=0.9",
       ...customHeaders,
+      ...(incomingRange ? { Range: incomingRange } : {}),
     };
 
     const fetchHeaders: Record<string, string> = {
@@ -224,6 +225,51 @@ export async function handleHlsProxyRequest(
         signal: AbortSignal.timeout(15_000),
       });
     }
+
+    return { response, origin, referer };
+  };
+
+  if (incomingRange) {
+    try {
+      const { response } = await fetchUpstream();
+      if (!response.ok && response.status !== 206) {
+        return new Response(
+          `Proxy target returned status: ${response.status} ${response.statusText}`,
+          {
+            status: response.status,
+            headers: { ...CORS_PNA_HEADERS, "Cache-Control": "no-store" },
+          },
+        );
+      }
+      const passthroughHeaders = new Headers({
+        ...CORS_PNA_HEADERS,
+        "Content-Type": response.headers.get("content-type") || "video/mp4",
+        "Accept-Ranges": response.headers.get("accept-ranges") || "bytes",
+        "Cache-Control": "public, max-age=3600",
+      });
+      const contentRange = response.headers.get("content-range");
+      const contentLength = response.headers.get("content-length");
+      if (contentRange) passthroughHeaders.set("Content-Range", contentRange);
+      if (contentLength) passthroughHeaders.set("Content-Length", contentLength);
+
+      return new Response(response.body, {
+        status: response.status,
+        headers: passthroughHeaders,
+      });
+    } catch (error: any) {
+      return new Response(
+        `Proxy server error: ${error?.message || "Unknown"}`,
+        { status: 500, headers: CORS_PNA_HEADERS },
+      );
+    }
+  }
+
+  const workPromise = (async (): Promise<{
+    status: number;
+    headers: Record<string, string>;
+    body: Uint8Array;
+  }> => {
+    const { response, origin, referer } = await fetchUpstream();
 
     if (!response.ok) {
       return {

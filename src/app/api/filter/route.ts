@@ -1,6 +1,9 @@
 import { CACHE_HEADERS, fetchMediaPage } from "@/lib/anilist";
 import { NextRequest, NextResponse } from "next/server";
 
+export const runtime = "nodejs";
+export const maxDuration = 30;
+
 const STATUS_MAP: Record<string, string> = {
   "FINISHED-AIRING": "FINISHED",
   FINISHED: "FINISHED",
